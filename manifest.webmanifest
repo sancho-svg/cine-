@@ -1,0 +1,17 @@
+{
+  "name": "Ciné — films, séries et documentaires gratuits en français",
+  "short_name": "Ciné",
+  "application_name": "Ciné",
+  "description": "Documentaires, films entiers et séries gratuits, en français ou sous-titrés en français, trouvés sur tout le web. Ciné n'héberge rien.",
+  "lang": "fr",
+  "dir": "ltr",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f3eee6",
+  "theme_color": "#f3eee6",
+  "categories": ["entertainment", "search"],
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
