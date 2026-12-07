@@ -345,3 +345,424 @@ window.BOBINE_CLASSIFY = (() => {
     marqueDoc, marqueSerie, marqueFilm, numEpisode, matchEpisodeTitre
   };
 })();
+
+/* ===== sources.js ===== */
+/* Ciné — recherche large, progressive, SANS PLAFOND DE SITES.
+   - plusieurs moteurs web et vidéo, en français ;
+   - tout domaine public qui répond peut ramener des fiches, même inconnu ;
+   - si une page contient un lien vers une vidéo publique, on suit ce lien,
+     quel que soit le domaine ;
+   - plafonds uniquement : le temps (45 s), le nombre de cartes, et les filtres
+     de type, de langue et de bande-annonce. Timeout ~8 s par source. */
+"use strict";
+
+window.BOBINE_SOURCES = (() => {
+  const TIMEOUT = 8000;
+  const DELAI_GLOBAL = 45000;
+
+  function avecTimeout(ms) {
+    const c = new AbortController();
+    const t = setTimeout(() => c.abort(), ms);
+    return { signal: c.signal, fin: () => clearTimeout(t) };
+  }
+
+  async function fetchJSON(url, options = {}) {
+    const { signal, fin } = avecTimeout(options.timeout || TIMEOUT);
+    try {
+      const { timeout, ...envoi } = options;
+      const rep = await fetch(url, { signal, ...envoi });
+      if (!rep.ok) throw new Error("http " + rep.status);
+      return await rep.json();
+    } finally { fin(); }
+  }
+
+  async function fetchTexte(url, options = {}) {
+    const { signal, fin } = avecTimeout(options.timeout || TIMEOUT);
+    try {
+      const rep = await fetch(url, { signal });
+      if (!rep.ok) throw new Error("http " + rep.status);
+      return await rep.text();
+    } finally { fin(); }
+  }
+
+  function domaine(url) {
+    try { return new URL(url).hostname.replace(/^www\./, ""); } catch { return "web"; }
+  }
+
+  function texte(s, n = 300) {
+    return (s || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, n);
+  }
+
+  /* ---------- Lecteurs intégrables : hôtes connus et sûrs seulement ---------- */
+  function embedPour(url) {
+    if (!url) return null;
+    let u;
+    try { u = new URL(url); } catch { return null; }
+    const h = u.hostname.replace(/^www\./, "");
+    const p = u.pathname;
+
+    if (h === "youtube.com" || h === "m.youtube.com" || h === "youtu.be") {
+      const id = h === "youtu.be" ? p.slice(1) : u.searchParams.get("v");
+      return id ? `https://www.youtube-nocookie.com/embed/${id}?hl=fr&rel=0` : null;
+    }
+    if (h === "dailymotion.com" || h === "dai.ly") {
+      const id = h === "dai.ly" ? p.slice(1) : (p.match(/\/video\/([a-z0-9]+)/i) || [])[1];
+      return id ? `https://www.dailymotion.com/embed/video/${id}` : null;
+    }
+    if (h === "archive.org") {
+      const id = (p.match(/\/details\/([^/]+)/) || [])[1];
+      return id ? `https://archive.org/embed/${id}` : null;
+    }
+    if (h === "odysee.com") {
+      return p.length > 1 ? `https://odysee.com/$/embed${p}` : null;
+    }
+    if (u.protocol === "https:" && /peer|tube|video/.test(h) && /^\/(videos\/)?watch\//.test(p)) {
+      const id = (p.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i) || [])[1];
+      return id ? `https://${h}/videos/embed/${id}` : null;
+    }
+    if (h === "ok.ru") {
+      const id = (p.match(/\/video\/(\d+)/) || [])[1];
+      return id ? `https://ok.ru/videoembed/${id}` : null;
+    }
+    if (h === "vk.com" || h === "vkvideo.ru") {
+      const m = p.match(/video(-?\d+)_(\d+)/) || (u.searchParams.get("z") || "").match(/video(-?\d+)_(\d+)/) || [];
+      return m[1] ? `https://vk.com/video_ext.php?oid=${m[1]}&id=${m[2]}` : null;
+    }
+    if (h === "upload.wikimedia.org") return { video: url };
+    if (h === "commons.wikimedia.org") {
+      const f = u.searchParams.get("title");
+      return f ? { fichier: f } : null;
+    }
+    if (h === "arte.tv") {
+      const id = (p.match(/([0-9]{6,7}-[0-9A-Z])/) || [])[1];
+      const embed = url.includes("/embed") ? url : (id ? `https://www.arte.tv/embeds/fr/${id}` : null);
+      return embed || null;
+    }
+    if (h === "rts.ch") {
+      return url.includes("/embed/") ? url : null;
+    }
+    if (h === "onf.ca" || h === "nfb.ca") {
+      const id = (p.match(/film\/([^/]+)/) || [])[1];
+      return url.includes("/embed") ? url : (id ? `https://www.onf.ca/embed/${id}/` : null);
+    }
+    if (h === "vimeo.com") {
+      const id = (p.match(/\/(\d{6,})/) || [])[1];
+      return id ? `https://player.vimeo.com/video/${id}` : null;
+    }
+    /* Tout autre hôte : pas d'iframe inventée. Le résultat s'affiche quand même. */
+    return null;
+  }
+
+  function ficheDepuisLien(url, extra = {}) {
+    const emb = embedPour(url);
+    return Object.assign({
+      id: url,
+      titre: extra.titre || "",
+      createur: extra.createur || null,
+      annee: extra.annee || null,
+      duree: extra.duree || null,
+      site: domaine(url),
+      url,
+      embed: emb,
+      vignette: extra.vignette || null,
+      resume: extra.resume || "",
+      source: extra.source || "web",
+      langue: extra.langue || null
+    }, extra);
+  }
+
+  /* ---------- Moteurs ---------- */
+
+  async function internetArchive(mode, requetes) {
+    const lang = "AND (language:french OR language:fre OR language:français OR title:(vf OR vostfr OR français))";
+    const champs = ["identifier", "title", "description", "year", "runtime", "creator", "collection"].map(encodeURIComponent).join("&fl%5B%5D=");
+    const sortis = [];
+    /* Toutes les requêtes, en parallèle : aucune limite sur leur nombre. */
+    const taches = requetes.map(async (req) => {
+      const q = encodeURIComponent(`(${req}) AND mediatype:(movies) ${lang}`);
+      const url = `https://archive.org/advancedsearch.php?q=${q}&fl%5B%5D=${champs}&rows=40&page=1&output=json`;
+      const data = await fetchJSON(url);
+      const docs = (data.response && data.response.docs) || [];
+      for (const d of docs) {
+        let duree = null;
+        if (d.runtime) {
+          const rt = Array.isArray(d.runtime) ? d.runtime[0] : d.runtime;
+          if (/^\d+$/.test(String(rt))) duree = Math.round(+rt / 60);
+          else {
+            const parts = String(rt).split(":").map(Number);
+            if (parts.length === 3) duree = parts[0] * 60 + parts[1];
+            else if (parts.length === 2) duree = parts[0];
+          }
+        }
+        const coll = Array.isArray(d.collection) ? d.collection : [d.collection];
+        sortis.push({
+          id: "ia-" + d.identifier,
+          titre: texte(Array.isArray(d.title) ? d.title[0] : d.title, 160),
+          createur: Array.isArray(d.creator) ? d.creator[0] : (d.creator || null),
+          annee: d.year ? +d.year : null,
+          duree,
+          site: "archive.org",
+          url: "https://archive.org/details/" + d.identifier,
+          embed: "https://archive.org/embed/" + d.identifier,
+          vignette: `https://archive.org/services/img/${d.identifier}`,
+          resume: texte(d.description, 320),
+          source: "internet-archive",
+          langue: null,
+          sourceCinema: coll.some((c) => /feature_films|film_noir|silent_film|prelinger|sci-fi/i.test(String(c))),
+          typeSource: coll.some((c) => /documentar/i.test(String(c))) ? "doc" : null
+        });
+      }
+    });
+    await Promise.allSettled(taches);
+    return sortis;
+  }
+
+  async function dailymotion(mode, requetes) {
+    const sortis = [];
+    const taches = requetes.map(async (req) => {
+      const url = "https://api.dailymotion.com/videos?search=" + encodeURIComponent(req) +
+        "&fields=id,title,duration,owner.screenname,created_time,thumbnail_360_url,description,languages" +
+        "&limit=50&language=fr&locale=fr";
+      const data = await fetchJSON(url);
+      for (const v of data.list || []) {
+        const annee = v.created_time ? new Date(v.created_time * 1000).getFullYear() : null;
+        sortis.push({
+          id: "dm-" + v.id,
+          titre: texte(v.title, 160),
+          createur: v["owner.screenname"] || null,
+          annee,
+          duree: v.duration ? Math.round(v.duration / 60) : null,
+          site: "dailymotion.com",
+          url: "https://www.dailymotion.com/video/" + v.id,
+          embed: "https://www.dailymotion.com/embed/video/" + v.id,
+          vignette: v.thumbnail_360_url || null,
+          resume: texte(v.description, 320),
+          source: "dailymotion",
+          langue: null,
+          metaLangue: (v.languages && v.languages[0]) || null
+        });
+      }
+    });
+    await Promise.allSettled(taches);
+    return sortis;
+  }
+
+  const INSTANCES_PEERTUBE = ["framatube.org", "video.lqdn.fr", "peertube.stream"];
+
+  async function peertube(mode, requetes) {
+    const sortis = [];
+    /* toutes les requêtes × toutes les instances, en parallèle */
+    const taches = requetes.flatMap((req) => INSTANCES_PEERTUBE.map(async (hote) => {
+      const url = `https://${hote}/api/v1/search/videos?search=${encodeURIComponent(req)}&languageOneOf=fr&count=15`;
+      const data = await fetchJSON(url, { timeout: 6000 });
+      for (const v of data.data || data || []) {
+        sortis.push({
+          id: "pt-" + hote + "-" + (v.uuid || v.id),
+          titre: texte(v.name, 160),
+          createur: v.account && v.account.displayName || null,
+          annee: v.publishedAt ? new Date(v.publishedAt).getFullYear() : null,
+          duree: v.duration ? Math.round(v.duration / 60) : null,
+          site: hote,
+          url: `https://${hote}/videos/watch/${v.uuid || v.id}`,
+          embed: `https://${hote}/videos/embed/${v.uuid || v.id}`,
+          vignette: v.thumbnailUrl || null,
+          resume: texte(v.description, 320),
+          source: "peertube",
+          langue: null,
+          metaLangue: "fr"
+        });
+      }
+    }));
+    await Promise.allSettled(taches);
+    return sortis;
+  }
+
+  async function odysee(mode, requetes) {
+    const url = "https://api.na-backend.odysee.com/api/v1/proxy?m=claim_search";
+    const taches = requetes.map(async (req) => {
+      const corps = {
+        jsonrpc: "2.0", id: 1, method: "claim_search",
+        params: { text: req, claim_type: ["stream"], media_type: ["video"],
+                  any_language: ["fr"], page_size: 20, order_by: ["relevance"] }
+      };
+      const data = await fetchJSON(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(corps)
+      });
+      const items = (data.result && data.result.items) || [];
+      return items.map((it) => ({
+        id: "od-" + it.claim_id,
+        titre: texte(it.name && it.value ? (it.value.title || it.name) : it.name, 160),
+        createur: it.signing_channel && it.signing_channel.name || null,
+        annee: null,
+        duree: it.value && it.value.video && it.value.video.duration ? Math.round(it.value.video.duration / 60) : null,
+        site: "odysee.com",
+        url: "https://odysee.com/" + (it.canonical_url || "").replace("lbry://", "").replace(/#/g, ":"),
+        embed: it.canonical_url ? "https://odysee.com/$/embed/" + it.canonical_url.replace("lbry://", "").replace(/#/g, ":") : null,
+        vignette: it.value && it.value.thumbnail ? it.value.thumbnail.url : null,
+        resume: texte(it.value && it.value.description, 320),
+        source: "odysee",
+        langue: null,
+        metaLangue: "fr"
+      }));
+    });
+    const lots = await Promise.allSettled(taches);
+    return lots.filter((l) => l.status === "fulfilled").flatMap((l) => l.value);
+  }
+
+  async function wikimediaCommons(mode, requetes) {
+    const taches = requetes.map(async (req) => {
+      const url = "https://commons.wikimedia.org/w/api.php?action=query&format=json&origin=*" +
+        "&generator=search&gsrsearch=" + encodeURIComponent(req + " filetype:video") +
+        "&gsrlimit=20&gsrnamespace=6&prop=imageinfo&iiprop=url|extmetadata|mime&iiurlwidth=480";
+      const data = await fetchJSON(url);
+      const pages = (data.query && data.query.pages ? Object.values(data.query.pages) : []);
+      return pages.map((p) => {
+        const info = p.imageinfo && p.imageinfo[0];
+        if (!info) return null;
+        const annee = info.extmetadata && info.extmetadata.DateTimeOriginal
+          ? parseInt((info.extmetadata.DateTimeOriginal.value || "").slice(0, 4), 10) : null;
+        return {
+          id: "wc-" + p.pageid,
+          titre: texte(p.title.replace(/^File:|^Fichier:/, "").replace(/\.(webm|ogv|mp4|dv|mid)$/i, ""), 160),
+          createur: info.extmetadata && info.extmetadata.Artist ? texte(info.extmetadata.Artist.value, 80) : null,
+          annee: isNaN(annee) ? null : annee,
+          duree: null,
+          site: "commons.wikimedia.org",
+          url: info.descriptionurl || ("https://commons.wikimedia.org/wiki/" + encodeURIComponent(p.title)),
+          embed: { video: info.url, fichier: p.title },
+          vignette: info.thumburl || null,
+          resume: texte(info.extmetadata && info.extmetadata.ImageDescription ? info.extmetadata.ImageDescription.value : "", 320),
+          source: "wikimedia-commons",
+          langue: null
+        };
+      });
+    });
+    const lots = await Promise.allSettled(taches);
+    return lots.filter((l) => l.status === "fulfilled").flatMap((l) => l.value).filter(Boolean);
+  }
+
+  /* ---------- Suivi de liens : tout domaine public ---------- */
+  const MOTIFS_VIDEOS = [
+    /https?:\/\/(?:www\.|m\.)?youtube\.com\/watch\?v=[\w-]{6,}/g,
+    /https?:\/\/(?:www\.)?youtu\.be\/[\w-]{6,}/g,
+    /https?:\/\/(?:www\.)?dailymotion\.com\/video\/[a-z0-9]+/gi,
+    /https?:\/\/(?:www\.)?archive\.org\/details\/[\w.\-\/]+/g,
+    /https?:\/\/odysee\.com\/@[\w:\-.\/]+/g,
+    /https?:\/\/[a-z0-9.\-]+\/videos\/watch\/[0-9a-f\-]{20,}/gi,
+    /https?:\/\/(?:www\.)?vimeo\.com\/\d{6,}/g,
+    /https?:\/\/(?:www\.)?ok\.ru\/video\/\d+/g,
+    /https?:\/\/vk\.com\/video-?\d+_\d+/g
+  ];
+
+  function liensVideosDans(textePage) {
+    const trouves = new Set();
+    for (const motif of MOTIFS_VIDEOS) {
+      const ms = textePage.match(motif) || [];
+      for (const m of ms) trouves.add(m.split("&")[0].replace(/[)\]"'>.,]+$/, ""));
+    }
+    return [...trouves].slice(0, 25);
+  }
+
+  async function lecturePublique(url) {
+    /* D'abord direct. Si le CORS bloque, lecture via un service public de lecture
+       de pages (aucune clé, aucune restriction de domaine). */
+    try { return await fetchTexte(url, { timeout: 6000 }); } catch { /* CORS probable */ }
+    const lecteurs = [
+      "https://r.jina.ai/" + url,
+      "https://api.allorigins.win/raw?url=" + encodeURIComponent(url)
+    ];
+    for (const l of lecteurs) {
+      try { return await fetchTexte(l, { timeout: 8000 }); } catch { /* suivant */ }
+    }
+    return null;
+  }
+
+  async function suiviDeLiens(mode, requetes) {
+    const moteur = "https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(requetes[0]);
+    const page = await lecturePublique(moteur);
+    if (!page) return [];
+    const liens = liensVideosDans(page);
+    const sortis = [];
+    for (const lien of liens) {
+      const f = ficheDepuisLien(lien, { source: "web-suivi", titre: "" });
+      sortis.push(f);
+    }
+    return sortis;
+  }
+
+  /* ---------- Construction des requêtes par onglet.
+     Aucune limite sur leur nombre : toutes les variantes francophones partent. ---------- */
+  function requetes(mode, phrase) {
+    const base = phrase.trim();
+    if (!base) return [];
+    if (mode === "film") {
+      return [
+        `${base} film complet`,
+        `${base} film entier VF`,
+        `${base} long métrage français`,
+        `${base} film complet français -documentaire -reportage`
+      ];
+    }
+    if (mode === "serie") {
+      return [
+        `${base} épisode VF`,
+        `${base} saison VF`,
+        `${base} VOSTFR`,
+        `${base} version française`,
+        `${base} sous-titré français`,
+        `${base} épisode 1 VF`
+      ];
+    }
+    return [
+      `${base} documentaire`,
+      `${base} documentaire français`,
+      `${base} reportage VF`,
+      `${base} doc français`
+    ];
+  }
+
+  const MOTEURS = [internetArchive, dailymotion, peertube, wikimediaCommons, odysee, suiviDeLiens];
+
+  /* ---------- Recherche progressive ---------- */
+  async function chercher(mode, phrases, options = {}) {
+    const cumul = [];
+    const vus = new Set();
+    let onLot = options.onLot || (() => {});
+    let echecTotal = true;
+
+    const requetesParMoteur = MOTEURS.map((m) => (Array.isArray(phrases) ? phrases : [phrases]));
+
+    const taches = MOTEURS.map((moteur, i) =>
+      moteur(mode, requetesParMoteur[i])
+        .then((items) => {
+          if (!Array.isArray(items)) return;
+          if (items.length) echecTotal = false;
+          let nouveautes = 0;
+          for (const it of items) {
+            if (!it || !it.titre) continue;
+            const cle = normaliserTitre(it.titre) + "|" + domaine(it.url);
+            if (vus.has(cle) || vus.has(normaliserTitre(it.titre))) continue;
+            vus.add(cle);
+            cumul.push(it);
+            nouveautes++;
+          }
+          if (nouveautes) onLot(cumul.slice());
+        })
+        .catch(() => { /* source muette : on passe à la suivante */ })
+    );
+
+    const garde = new Promise((resoudre) => setTimeout(resoudre, DELAI_GLOBAL));
+    await Promise.race([Promise.allSettled(taches), garde]);
+    return { resultats: cumul, echecTotal };
+  }
+
+  function normaliserTitre(t) {
+    return (t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .replace(/\b(film complet|film entier|long m[eé]trage|vf|vostfr|hd|4k)\b/g, "")
+      .replace(/[^a-z0-9]+/g, " ").trim();
+  }
+
+  return { chercher, embedPour, requetes, normaliserTitre, ficheDepuisLien, lecturePublique };
+})();
