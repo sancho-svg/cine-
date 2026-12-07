@@ -766,3 +766,862 @@ window.BOBINE_SOURCES = (() => {
 
   return { chercher, embedPour, requetes, normaliserTitre, ficheDepuisLien, lecturePublique };
 })();
+/* ===== wiki.js ===== */
+/* Ciné — Wikipédia francophone et Wikidata.
+   Synopsis sans rien inventer, liste des épisodes par saison, résolution d'œuvre
+   (titre canonique, alias, année, type) pour ne pas mélanger deux homonymes. */
+"use strict";
+
+window.BOBINE_WIKI = (() => {
+  const FR = "https://fr.wikipedia.org/w/api.php";
+
+  async function apiWiki(params) {
+    const url = FR + "?format=json&origin=*&" + new URLSearchParams(params);
+    const rep = await fetch(url);
+    if (!rep.ok) throw new Error("http " + rep.status);
+    return rep.json();
+  }
+
+  /* ---------- Synopsis ---------- */
+  async function resume(titre) {
+    try {
+      const rep = await fetch("https://fr.wikipedia.org/api/rest_v1/page/summary/" + encodeURIComponent(titre) +
+        "?redirect=true", { headers: { "Accept-Language": "fr" } });
+      if (!rep.ok) return null;
+      const data = await rep.json();
+      if (data.type === "disambiguation") return { resume: null, homonymie: true, page: data.titles && data.titles.canonical };
+      return data.extract ? { resume: data.extract, page: data.titles && data.titles.canonical, homonymie: false } : null;
+    } catch { return null; }
+  }
+
+  /* ---------- Résolution d'œuvre (Wikidata) ---------- */
+  const TYPES_WIKIDATA = {
+    Q11424: "film", Q24869: "film", Q506240: "film", Q40860: "film",
+    Q5398426: "serie", Q15744341: "serie", Q21197970: "serie",
+    Q93204: "doc", Q2267305: "doc", Q130232: "doc", Q6913033: "doc"
+  };
+
+  async function resoudreOeuvre(titre) {
+    try {
+      const url = "https://www.wikidata.org/w/api.php?action=wbsearchentities&format=json&origin=*&language=fr&limit=5&search=" + encodeURIComponent(titre);
+      const rep = await fetch(url);
+      const data = await rep.json();
+      const ids = (data.search || []).map((s) => s.id);
+      if (!ids.length) return null;
+      const urlEnt = "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*&props=labels|claims|aliases&languages=fr|en&ids=" + ids.join("|");
+      const dataEnt = await (await fetch(urlEnt)).json();
+      for (const id of ids) {
+        const ent = dataEnt.entities && dataEnt.entities[id];
+        if (!ent) continue;
+        const p31 = (ent.claims && ent.claims.P31 || []).map((c) => c.mainsnak && c.mainsnak.datavalue && c.mainsnak.datavalue.value && c.mainsnak.datavalue.value.id);
+        const type = (p31 || []).map((q) => TYPES_WIKIDATA[q]).find(Boolean) || null;
+        const annees = (ent.claims && ent.claims.P577 || [])
+          .map((c) => c.mainsnak && c.mainsnak.datavalue && c.mainsnak.datavalue.value && c.mainsnak.datavalue.value.time)
+          .filter(Boolean).map((t) => parseInt(t.slice(1, 5), 10)).filter((n) => !isNaN(n));
+        const label = ent.labels && (ent.labels.fr || ent.labels.en) ? (ent.labels.fr || ent.labels.en).value : null;
+        if (!label) continue;
+        const alias = ent.aliases && ent.aliases.fr ? ent.aliases.fr.map((a) => a.value) : [];
+        return { id, label, alias, type, annee: annees.length ? Math.min(...annees) : null };
+      }
+      return null;
+    } catch { return null; }
+  }
+
+  /* ---------- Grille des épisodes ---------- */
+  function trouverPageEpisodes(titreSerie, recherche) {
+    return apiWiki({
+      action: "query", list: "search", srsearch: "Liste des épisodes de " + titreSerie,
+      srlimit: 5, srnamespace: 0
+    }).then((data) => {
+      const hits = (data.query && data.query.search) || [];
+      if (!hits.length) return null;
+      const bon = hits.find((h) => /liste des [ée]pisodes/i.test(h.title)) || hits[0];
+      return bon.title;
+    }).catch(() => null);
+  }
+
+  async function wikitexte(titre) {
+    const data = await apiWiki({ action: "parse", page: titre, prop: "wikitext", formatversion: 2 });
+    return data.parse && data.parse.wikitext ? data.parse.wikitext[0].wikitext || "" : "";
+  }
+
+  function parseGrille(wiki) {
+    /* Découpe par saisons (titres de section) puis lit les lignes d'épisodes. */
+    const sections = wiki.split(/\n(?==+\s*[^\n]*[Ss]aison\s*\d+[^\n]*==+|\n)/g);
+    const saisons = [];
+    let courante = null;
+    const lignes = wiki.split("\n");
+    for (const ligne of lignes) {
+      const hs = ligne.match(/^={2,4}\s*(?:Saison|Season)\s*(\d{1,2})/i);
+      if (hs) { courante = { numero: +hs[1], episodes: [] }; saisons.push(courante); continue; }
+      if (!courante) continue;
+      const m = ligne.match(/^\|\s*(\d{1,3})\s*(?:\|\||\n)/);
+      if (!m) continue;
+      const nums = m[1];
+      const liens = [...ligne.matchAll(/\[\[(?:[^\]|]*\|)?([^\]]+)\]\]/g)].map((x) => x[1].trim());
+      const brut = ligne.replace(/\[\[([^\]|]*\|)?([^\]]+)\]\]/g, "$2").replace(/[{}<>|]/g, " ");
+      const mots = brut.split(/\s+/).filter((w) => w && !/^\d+$/.test(w) && w.length > 2 && !/^(fr|vf|vostfr|ep|s\d)/i.test(w));
+      const titre = (liens[0] || mots.slice(0, 8).join(" ") || "").trim();
+      if (titre) courante.episodes.push({ numero: +nums, titre });
+    }
+    return saisons.filter((s) => s.episodes.length);
+  }
+
+  async function grilleEpisodes(titreSerie) {
+    const page = await trouverPageEpisodes(titreSerie);
+    if (!page) return null;
+    try {
+      const wiki = await wikitexte(page);
+      const saisons = parseGrille(wiki);
+      return saisons.length ? { page, saisons } : null;
+    } catch { return null; }
+  }
+
+  return { resume, resoudreOeuvre, grilleEpisodes };
+})();
+
+/* ===== app.js ===== */
+/* Ciné — application. Trois onglets étanches, VF/VOSTFR, recherche progressive. */
+"use strict";
+
+(() => {
+  const C = window.BOBINE_CLASSIFY;
+  const S = window.BOBINE_SEEDS;
+  const W = window.BOBINE_WIKI;
+  const SRC = window.BOBINE_SOURCES;
+
+  const BANDEAUX = {
+    doc: "Documentaires gratuits, en français",
+    film: "Films entiers, en français",
+    serie: "Séries, en français"
+  };
+  const PLACEHOLDERS = {
+    doc: "Océan, Kafka, un sujet, une envie…",
+    film: "Un titre, ou une envie : film calme, années 70…",
+    serie: "Une série, un personnage, une envie…"
+  };
+  const VIDES = {
+    doc: { gros: "Rien dans le ciné.", texte: "Aucun film en français, ni sous-titré en français, pour cette recherche." },
+    film: { gros: "Rien dans le ciné.", texte: "Aucun film entier en français pour cette recherche." },
+    serie: { gros: "Rien dans le ciné.", texte: "Aucune série en français pour cette recherche." }
+  };
+  const VIDE_FAVORIS = "Aucun favori pour l'instant. Le cœur sur une carte les garde dans ce navigateur.";
+  const LIMITES = { doc: 80, film: 80, serie: 180 };
+  const PAS = 18;
+
+  const $ = (id) => document.getElementById(id);
+
+  /* ================= État ================= */
+  let etat = { q: "", mode: "doc", theme: "", duree: "", tri: "", fav: false };
+  let groupes = [];
+  let lotAffiche = PAS;
+  let rechercheId = 0;
+  let dejaAffiche = false;
+
+  /* ================= Réglages (localStorage) ================= */
+  const CLE_REGLAGES = "cine-reglages";
+  const CLE_FAVORIS = "cine-favoris";
+  const CLE_FAVORIS_WEB = "cine-favoris-web";
+
+  function lireJSON(cle, defaut) {
+    try {
+      const v = localStorage.getItem(cle);
+      return v ? JSON.parse(v) : defaut;
+    } catch { return defaut; }
+  }
+  function ecrireJSON(cle, valeur) {
+    try { localStorage.setItem(cle, JSON.stringify(valeur)); } catch { /* plein ou refusé */ }
+  }
+
+  function sauverReglages() {
+    ecrireJSON(CLE_REGLAGES, { version: 1, q: etat.q, mode: etat.mode, theme: etat.theme,
+      duree: etat.duree, tri: etat.tri, fav: etat.fav });
+  }
+  function restaurerReglages() {
+    const r = lireJSON(CLE_REGLAGES, null);
+    if (!r || typeof r !== "object") return;
+    etat.mode = ["doc", "film", "serie"].includes(r.mode) ? r.mode : etat.mode;
+    etat.q = typeof r.q === "string" && r.q.length >= 2 ? r.q : etat.q;
+    etat.theme = typeof r.theme === "string" ? r.theme : "";
+    etat.duree = ["court", "moyen", "long"].includes(r.duree) ? r.duree : "";
+    etat.tri = ["recent", "court", "long", "titre"].includes(r.tri) ? r.tri : "";
+    etat.fav = !!r.fav;
+  }
+
+  function chargerFavoris() { return lireJSON(CLE_FAVORIS, []); }
+  function estFavori(id) { return chargerFavoris().some((f) => f.id === id); }
+  function basculerFavori(fiche) {
+    let liste = chargerFavoris();
+    if (liste.some((f) => f.id === fiche.id)) liste = liste.filter((f) => f.id !== fiche.id);
+    else {
+      liste.push(fiche);
+      if (fiche.source !== "arte-local") {
+        const web = lireJSON(CLE_FAVORIS_WEB, []).filter((f) => f.id !== fiche.id);
+        web.push(fiche);
+        ecrireJSON(CLE_FAVORIS_WEB, web.slice(-40));
+      }
+    }
+    ecrireJSON(CLE_FAVORIS, liste);
+  }
+
+  /* ================= URL ================= */
+  function ecrireURL() {
+    const p = new URLSearchParams();
+    if (etat.q) p.set("q", etat.q);
+    if (etat.mode !== "doc") p.set("mode", etat.mode);
+    if (etat.theme) p.set("theme", etat.theme);
+    if (etat.duree) p.set("duree", etat.duree);
+    if (etat.tri) p.set("tri", etat.tri);
+    if (etat.fav) p.set("fav", "1");
+    history.replaceState(null, "", location.pathname + (p.toString() ? "?" + p : ""));
+  }
+
+  function lireURL() {
+    const p = new URLSearchParams(location.search);
+    if (p.toString() === "") return false;
+    if (p.has("q")) etat.q = p.get("q").trim();
+    const mode = p.get("mode");
+    if (mode === "film" || mode === "serie") etat.mode = mode;
+    if (p.has("theme")) etat.theme = p.get("theme");
+    if (["court", "moyen", "long"].includes(p.get("duree"))) etat.duree = p.get("duree");
+    if (["recent", "court", "long", "titre"].includes(p.get("tri"))) etat.tri = p.get("tri");
+    etat.fav = p.get("fav") === "1";
+    return p.has("film") ? p.get("film") : true;
+  }
+
+  /* ================= Filtres, tri, classement ================= */
+  function filtreDuree(groupe) {
+    if (!etat.duree) return true;
+    const d = groupe.representant.duree;
+    if (!d) return true; /* durée inconnue : jamais éliminée par le filtre */
+    if (etat.duree === "court") return d < 60;
+    if (etat.duree === "moyen") return d >= 60 && d <= 95;
+    return d > 95;
+  }
+
+  function score(groupe) {
+    const f = groupe.representant;
+    const q = etat.q.toLowerCase().trim();
+    const t = (f.titre || "").toLowerCase();
+    let s = 0;
+    if (q && q.length >= 2) {
+      const mots = q.split(/\s+/).filter((m) => m.length > 2);
+      const tous = mots.length && mots.every((m) => t.includes(m));
+      const certains = mots.some((m) => t.includes(m));
+      s += tous ? 40 : certains ? 18 : 0;
+    }
+    const periode = S.detecterPeriode(etat.q);
+    if (f.annee) {
+      if (periode && f.annee >= periode.debut && f.annee <= periode.fin) s += 18;
+      else if (!periode) s += 6;
+    }
+    if (f.langue === "VF") s += 8;
+    else if (f.langue === "VOSTFR") s += 4;
+    const d = f.duree;
+    if (d) {
+      if (etat.mode === "film" && d >= 70) s += 10;
+      if (etat.mode === "serie" && d >= 18 && d <= 75) s += 10;
+      if (etat.mode === "doc" && d >= 20) s += 10;
+    }
+    if (f.source === "arte-local") s -= 5;
+    return s;
+  }
+
+  function trier(groupes) {
+    const tri = etat.tri || (etat.mode === "serie" ? "episodes" : "pertinence");
+    const copie = groupes.slice();
+    if (tri === "pertinence") copie.sort((a, b) => score(b) - score(a));
+    else if (tri === "recent") copie.sort((a, b) => (b.representant.annee || 0) - (a.representant.annee || 0));
+    else if (tri === "court") copie.sort((a, b) => (a.representant.duree || 1e9) - (b.representant.duree || 1e9));
+    else if (tri === "long") copie.sort((a, b) => (b.representant.duree || 0) - (a.representant.duree || 0));
+    else if (tri === "titre") copie.sort((a, b) => a.representant.titre.localeCompare(b.representant.titre, "fr"));
+    else if (tri === "episodes") copie.sort((a, b) => {
+      const ea = C.numEpisode(a.representant.titre) || { saison: 99, ep: 999 };
+      const eb = C.numEpisode(b.representant.titre) || { saison: 99, ep: 999 };
+      return (ea.saison - eb.saison) || (ea.ep - eb.ep);
+    });
+    return copie;
+  }
+
+  function groupesVisibles() {
+    return trier(groupes.filter(filtreDuree)).slice(0, LIMITES[etat.mode]);
+  }
+
+  /* ================= Recherche ================= */
+  async function lancerRecherche() {
+    const id = ++rechercheId;
+    dejaAffiche = false;
+    groupes = [];
+    lotAffiche = PAS;
+    majResultats();
+    $("grille-series").hidden = true;
+    $("une").hidden = true;
+
+    const q = etat.q.trim();
+    if (etat.fav) { finDeRecherche(id, false); return; }
+    if (q.length < 2) { finDeRecherche(id, false); return; }
+
+    let phrases = SRC.requetes(etat.mode, q);
+
+    /* Phrase thématique : partir d'œuvres de fiction, jamais la phrase brute. */
+    const theme = S.detecterTheme(q, etat.mode);
+    if (theme && (etat.mode === "film" || etat.mode === "serie")) {
+      /* tous les titres-graines du thème partent, aucun plafond */
+      const marque = etat.mode === "film" ? "film complet français" : "saison épisode VF";
+      phrases = theme.titres.map((t) => `${t} ${marque}`);
+      chargerGrille(q);
+    }
+
+    $("statut").textContent = "";
+    const lots = await SRC.chercher(etat.mode, phrases, {
+      onLot: (candidats) => {
+        if (id !== rechercheId) return;
+        const accepte = filtrerCandidats(candidats);
+        if (accepte.length) {
+          $("statut").textContent = "Premiers résultats. La recherche continue.";
+          majResultats();
+        }
+      }
+    });
+    if (id !== rechercheId) return;
+    finDeRecherche(id, lots.echecTotal);
+  }
+
+  function filtrerCandidats(candidats) {
+    const ajoutes = [];
+    for (const c of candidats) {
+      if (c.source === "arte-local") {
+        if (etat.mode === "doc" && correspondThemeArte(c)) {
+          ajoutes.push({ id: c.id, representant: c, versions: [c] });
+        }
+        continue;
+      }
+      const langue = C.garder(c, etat.mode);
+      if (!langue) continue;
+      c.langue = langue;
+      const cle = SRC.normaliserTitre(c.titre);
+      const existant = groupes.find((g) => SRC.normaliserTitre(g.representant.titre) === cle);
+      if (existant) {
+        if (!existant.versions.some((v) => v.url === c.url)) existant.versions.push(c);
+      } else {
+        groupes.push({ id: c.id, representant: c, versions: [c] });
+        ajoutes.push(c);
+      }
+    }
+    return ajoutes;
+  }
+
+  function correspondThemeArte(c) {
+    if (!etat.theme) return true;
+    return true; /* la sélection locale ARTE reste disponible, classée après les résultats web */
+  }
+
+  async function finDeRecherche(id, echecTotal) {
+    if (id !== rechercheId) return;
+    $("statut").textContent = "";
+    dejaAffiche = true;
+    majResultats();
+    if (etat.mode === "serie" && etat.q.trim().length >= 2 && !S.detecterTheme(etat.q, "serie")) {
+      chargerGrille(etat.q.trim());
+    }
+    if (!groupes.length && !echecTotal) return;
+    if (!groupes.length && echecTotal && !etat.fav) {
+      $("vide").hidden = false;
+      $("vide").innerHTML = '<p class="gros">La recherche a échoué.</p><p>Réessayez, ou passez par les liens « Chercher aussi sur le web ».</p>';
+    }
+  }
+
+  /* ================= Rendu ================= */
+  function majResultats() {
+    const visibles = groupesVisibles();
+    const grille = $("grille");
+    grille.innerHTML = "";
+    const partie = visibles.slice(0, lotAffiche);
+
+    for (const g of partie) grille.appendChild(carte(g));
+
+    $("voir-plus").hidden = visibles.length <= lotAffiche;
+    const vide = $("vide");
+    if (!visibles.length && dejaAffiche) {
+      vide.hidden = false;
+      if (etat.fav) {
+        vide.innerHTML = `<p class="gros">${VIDES.doc.gros}</p><p>${VIDE_FAVORIS}</p>`;
+      } else {
+        const v = VIDES[etat.mode];
+        vide.innerHTML = `<p class="gros">${v.gros}</p><p>${v.texte}</p>`;
+      }
+    } else {
+      vide.hidden = true;
+    }
+    if (partie.length || !dejaAffiche) vide.hidden = true;
+
+    liensWeb();
+    if (etat.mode === "doc") miseEnAvant();
+  }
+
+  function carte(g) {
+    const f = g.representant;
+    const el = document.createElement("article");
+    el.className = "carte";
+    el.tabIndex = 0;
+
+    const vig = document.createElement("div");
+    vig.className = "vignette";
+    if (f.vignette) {
+      const img = document.createElement("img");
+      img.loading = "lazy";
+      img.src = f.vignette;
+      img.alt = "";
+      img.onerror = () => { img.remove(); vig.innerHTML = '<span class="sans-image">▣</span>'; };
+      vig.appendChild(img);
+    } else {
+      vig.innerHTML = '<span class="sans-image">▣</span>';
+    }
+    el.appendChild(vig);
+
+    const corps = document.createElement("div");
+    corps.className = "carte-corps";
+    const titre = document.createElement("div");
+    titre.className = "carte-titre";
+    titre.textContent = f.titre;
+    corps.appendChild(titre);
+
+    const meta = document.createElement("div");
+    meta.className = "carte-meta";
+    meta.textContent = [f.createur, f.annee, f.duree ? f.duree + " min" : null].filter(Boolean).join(" · ");
+    corps.appendChild(meta);
+
+    if (g.versions.length > 1) {
+      const v = document.createElement("div");
+      v.className = "versions";
+      v.textContent = g.versions.length + " versions";
+      corps.appendChild(v);
+    }
+
+    const pied = document.createElement("div");
+    pied.className = "carte-pied";
+    if (f.langue) {
+      const b = document.createElement("span");
+      b.className = "badge" + (f.langue === "VOSTFR" ? " vostfr" : "");
+      b.textContent = f.langue;
+      pied.appendChild(b);
+    }
+    const site = document.createElement("span");
+    site.className = "site";
+    site.textContent = f.site;
+    pied.appendChild(site);
+
+    const coeur = document.createElement("button");
+    coeur.className = "coeur" + (estFavori(f.id) ? " actif" : "");
+    coeur.setAttribute("aria-label", "Garder dans les favoris");
+    coeur.textContent = estFavori(f.id) ? "♥" : "♡";
+    coeur.addEventListener("click", (e) => { e.stopPropagation(); basculerFavori(f); majResultats(); });
+    pied.appendChild(coeur);
+    corps.appendChild(pied);
+
+    el.appendChild(corps);
+    el.addEventListener("click", () => ouvrirPanneau(g));
+    el.addEventListener("keydown", (e) => { if (e.key === "Enter") ouvrirPanneau(g); });
+    return el;
+  }
+
+  /* ================= Séance à la une ================= */
+  function miseEnAvant() {
+    const accueil = !etat.q && !etat.theme && !etat.fav;
+    const section = $("une");
+    if (etat.mode !== "doc" || !accueil) { section.hidden = true; return; }
+    const fiche = S.ARTE_LOCALES[Math.floor(Math.random() * S.ARTE_LOCALES.length)];
+    section.hidden = false;
+    $("une-carte").innerHTML = "";
+    $("une-carte").appendChild(carte({ id: fiche.id, representant: fiche, versions: [fiche] }));
+  }
+
+  /* ================= Grille des épisodes (Séries) ================= */
+  async function chargerGrille(titreSerie) {
+    const donnees = await W.grilleEpisodes(titreSerie);
+    if (!donnees || !donnees.saisons.length) return;
+    const section = $("grille-series");
+    $("grille-series-titre").textContent = "Épisodes — " + titreSerie;
+    const corps = $("grille-series-corps");
+    corps.innerHTML = "";
+
+    for (const saison of donnees.saisons) {
+      const bloc = document.createElement("div");
+      bloc.className = "saison";
+      const h = document.createElement("h3");
+      h.textContent = "Saison " + saison.numero;
+      bloc.appendChild(h);
+      for (const ep of saison.episodes) {
+        const ligne = document.createElement("div");
+        ligne.className = "episode";
+        const num = document.createElement("span");
+        num.className = "num";
+        num.textContent = ep.numero + ".";
+        const titre = document.createElement("span");
+        titre.className = "titre-ep";
+        titre.textContent = ep.titre;
+
+        const version = trouverVersionEpisode(titreSerie, saison.numero, ep.numero);
+        ligne.appendChild(num);
+        ligne.appendChild(titre);
+        if (version) {
+          const b = document.createElement("span");
+          b.className = "badge" + (version.langue === "VOSTFR" ? " vostfr" : "");
+          b.textContent = version.langue;
+          ligne.appendChild(b);
+          const voir = document.createElement("a");
+          voir.href = version.url;
+          voir.target = "_blank";
+          voir.rel = "noopener";
+          voir.textContent = "Voir";
+          ligne.appendChild(voir);
+          const autres = trouverAutresVersions(titreSerie, saison.numero, ep.numero, version);
+          if (autres.length) {
+            const span = document.createElement("span");
+            span.className = "rien";
+            span.textContent = "Autres versions françaises : " + autres.map((a) => a.site).join(", ");
+            ligne.appendChild(span);
+          }
+        } else {
+          const rien = document.createElement("span");
+          rien.className = "rien";
+          rien.textContent = "Pas de version française ";
+          ligne.appendChild(rien);
+          const ou = document.createElement("a");
+          ou.href = "https://www.justwatch.com/fr/recherche?q=" + encodeURIComponent(titreSerie);
+          ou.target = "_blank";
+          ou.rel = "noopener";
+          ou.textContent = "Voir où la regarder en français";
+          ligne.appendChild(ou);
+        }
+        bloc.appendChild(ligne);
+      }
+      corps.appendChild(bloc);
+    }
+    section.hidden = false;
+  }
+
+  function trouverVersionEpisode(serie, saison, ep) {
+    for (const g of groupesVisibles()) {
+      const t = g.representant.titre.toLowerCase();
+      const n = C.numEpisode(t);
+      if (!n) continue;
+      if (saison && n.saison && n.saison !== saison) continue;
+      if (n.ep !== ep) continue;
+      if (!t.includes(serie.toLowerCase().split(" ")[0])) continue;
+      return g.representant;
+    }
+    return null;
+  }
+  function trouverAutresVersions(serie, saison, ep, sauf) {
+    const autres = [];
+    for (const g of groupesVisibles()) {
+      for (const v of g.versions) {
+        if (v.url === sauf.url) continue;
+        const n = C.numEpisode(v.titre.toLowerCase());
+        if (n && n.ep === ep && (!saison || !n.saison || n.saison === saison)) autres.push(v);
+      }
+    }
+    return autres.slice(0, 3);
+  }
+
+  /* ================= Panneau fiche ================= */
+  async function ouvrirPanneau(g) {
+    const f = g.representant;
+    const dlg = $("panneau");
+    const corps = $("panneau-corps");
+    corps.innerHTML = "";
+
+    const h = document.createElement("h2");
+    h.id = "panneau-titre";
+    h.textContent = f.titre;
+    corps.appendChild(h);
+
+    const emb = f.embed;
+    if (typeof emb === "string" && emb) {
+      const ifr = document.createElement("iframe");
+      ifr.className = "panneau-lecteur";
+      ifr.src = emb;
+      ifr.allowFullscreen = true;
+      ifr.setAttribute("referrerPolicy", "strict-origin-when-cross-origin");
+      ifr.setAttribute("allow", "fullscreen; encrypted-media; picture-in-picture");
+      corps.appendChild(ifr);
+    } else if (emb && emb.video) {
+      const v = document.createElement("video");
+      v.className = "panneau-lecteur";
+      v.controls = true;
+      v.src = emb.video;
+      corps.appendChild(v);
+    } else {
+      const pas = document.createElement("div");
+      pas.className = "panneau-sans-lecteur";
+      pas.innerHTML = "Pas de lecteur intégré. Ce programme se lit sur <strong>" + f.site + "</strong>.";
+      corps.appendChild(pas);
+    }
+
+    const meta = document.createElement("p");
+    meta.className = "panneau-meta";
+    meta.textContent = [
+      f.createur ? "Réalisé par " + f.createur : null,
+      f.annee ? String(f.annee) : null,
+      f.duree ? f.duree + " min" : null,
+      f.site,
+      f.langue
+    ].filter(Boolean).join(" · ");
+    corps.appendChild(meta);
+
+    const synopsis = document.createElement("p");
+    synopsis.className = "panneau-synopsis";
+    synopsis.textContent = f.resume || "Synopsis en cours de chargement…";
+    corps.appendChild(synopsis);
+    if (!f.resume) {
+      W.resume(f.titre.replace(/\s*(VF|VOSTFR|film complet|film entier)\s*/i, "")).then((r) => {
+        if (r && r.resume) synopsis.textContent = r.resume;
+        else synopsis.textContent = "";
+      });
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "panneau-actions";
+
+    const garder = document.createElement("button");
+    garder.className = "btn-garder" + (estFavori(f.id) ? " actif" : "");
+    garder.textContent = "Garder";
+    garder.addEventListener("click", () => {
+      basculerFavori(f);
+      garder.classList.toggle("actif");
+      majResultats();
+    });
+    actions.appendChild(garder);
+
+    const ouvrir = document.createElement("a");
+    ouvrir.className = "btn-ouvrir";
+    ouvrir.href = f.url;
+    ouvrir.target = "_blank";
+    ouvrir.rel = "noopener";
+    ouvrir.textContent = "Ouvrir sur " + f.site;
+    actions.appendChild(ouvrir);
+    corps.appendChild(actions);
+
+    if (g.versions.length > 1) {
+      const titreV = document.createElement("h3");
+      titreV.textContent = "Autres versions françaises";
+      corps.appendChild(titreV);
+      const ul = document.createElement("ul");
+      ul.className = "versions-liste";
+      for (const v of g.versions) {
+        const li = document.createElement("li");
+        const a = document.createElement("a");
+        a.href = v.url; a.target = "_blank"; a.rel = "noopener";
+        a.textContent = v.site + (v.langue ? " — " + v.langue : "");
+        li.appendChild(a);
+        if (v.duree) li.appendChild(document.createTextNode(" · " + v.duree + " min"));
+        ul.appendChild(li);
+      }
+      corps.appendChild(ul);
+    }
+
+    /* Dans le même esprit : 3 résultats du même onglet seulement. */
+    const meme = document.createElement("div");
+    meme.className = "meme-esprit";
+    const h3 = document.createElement("h3");
+    h3.textContent = "Dans le même esprit";
+    meme.appendChild(h3);
+    const grille = document.createElement("div");
+    grille.className = "grille";
+    const similaires = trier(groupes.filter((x) => x.id !== g.id)).slice(0, 3);
+    for (const s2 of similaires) grille.appendChild(carte(s2));
+    meme.appendChild(grille);
+    corps.appendChild(meme);
+
+    dlg.showModal();
+  }
+
+  /* ================= Liens « Chercher aussi sur le web » ================= */
+  function liensWeb() {
+    const q = etat.q.trim() || S.SUGGESTIONS_DOCS[0];
+    let requete = q;
+    if (etat.mode === "film") requete = q + " -documentaire -reportage";
+    else if (etat.mode === "doc") requete = q + " documentaire";
+    else requete = q + " épisode VF";
+    const enc = encodeURIComponent(requete);
+    const liens = [
+      ["Google", `https://www.google.com/search?q=${enc}&hl=fr`],
+      ["YouTube", `https://www.youtube.com/results?search_query=${enc}&hl=fr`],
+      ["DuckDuckGo", `https://duckduckgo.com/?q=${enc}`],
+      ["Bing vidéos", `https://www.bing.com/videos/search?q=${enc}`],
+      ["Internet Archive", `https://archive.org/search?query=${enc}`],
+      ["WikiFlix", "https://wikiflix.toolforge.org/"],
+      ["HENRI", "https://www.cinematheque.fr/henri/"],
+      ["CinéLibre", "https://cinelibre.fr/"],
+      ["JustWatch", `https://www.justwatch.com/fr/recherche?q=${enc}`],
+      ["france.tv", `https://www.france.tv/recherche/?q=${enc}`],
+      ["ARTE", `https://www.arte.tv/fr/search/?q=${enc}`],
+      ["TF1+", "https://www.tf1.fr/"],
+      ["M6+", `https://www.m6.fr/recherche?q=${enc}`],
+      ["Molotov", "https://www.molotov.tv/"],
+      ["Pluto TV", "https://pluto.tv/"],
+      ["Plex", `https://watch.plex.tv/fr/search?q=${enc}`],
+      ["Rakuten TV", `https://www.rakuten.tv/fr/search?q=${enc}`],
+      ["TV5MONDE+", "https://www.tv5mondeplus.com/"],
+      ["Samsung TV Plus", "https://www.samsung.com/fr/tvs/smart-tv/samsung-tv-plus/"],
+      ["Dailymotion", `https://www.dailymotion.com/search/${enc}`],
+      ["ONF", "https://www.onf.ca/"]
+    ];
+    const cont = $("liens-web");
+    cont.innerHTML = "";
+    for (const [nom, url] of liens) {
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.textContent = nom;
+      cont.appendChild(a);
+    }
+  }
+
+  /* ================= Onglets, filtres, formulaire ================= */
+  function appliquerMode() {
+    document.querySelectorAll(".onglet").forEach((o) =>
+      o.setAttribute("aria-selected", String(o.dataset.mode === etat.mode)));
+    $("bandeau-titre").textContent = BANDEAUX[etat.mode];
+    const champ = $("q");
+    champ.placeholder = PLACEHOLDERS[etat.mode];
+
+    const selectTheme = $("theme");
+    $("theme-label").textContent = etat.mode === "doc" ? "Thème" : "Genre";
+    const options = etat.mode === "doc" ? S.THEMES_DOCS
+      : etat.mode === "film" ? S.GENRES_FILMS : S.GENRES_SERIES;
+    selectTheme.innerHTML = "";
+    for (const opt of options) {
+      const o = document.createElement("option");
+      o.value = opt === "Tout" ? "" : opt;
+      o.textContent = opt;
+      selectTheme.appendChild(o);
+    }
+    selectTheme.value = etat.theme;
+
+    $("tri").value = etat.tri;
+    $("duree").value = etat.duree;
+    const fav = $("fav");
+    fav.setAttribute("aria-pressed", String(etat.fav));
+
+    suggestions();
+  }
+
+  function suggestions() {
+    if (etat.mode !== "doc" || etat.q) return;
+    const statut = $("statut");
+    statut.innerHTML = "Suggestions : " + S.SUGGESTIONS_DOCS
+      .map((s) => `<a href="#" data-suggestion="${s}" style="color:var(--rouge);font-weight:600;margin-right:8px">${s}</a>`).join("");
+    statut.querySelectorAll("[data-suggestion]").forEach((a) =>
+      a.addEventListener("click", (e) => {
+        e.preventDefault();
+        $("q").value = a.dataset.suggestion;
+        etat.q = a.dataset.suggestion;
+        ecrireURL(); sauverReglages();
+        lancerRecherche();
+      }));
+  }
+
+  function changerMode(mode) {
+    if (etat.mode === mode) return;
+    etat.mode = mode;
+    etat.theme = ""; /* changer d'onglet retire le thème, garde le texte */
+    appliquerMode();
+    ecrireURL(); sauverReglages();
+    lancerRecherche();
+  }
+
+  /* ================= Initialisation ================= */
+  function init() {
+    const filmOuvert = lireURL();
+    if (filmOuvert === false) restaurerReglages();
+
+    appliquerMode();
+
+    document.querySelectorAll(".onglet").forEach((o) =>
+      o.addEventListener("click", () => changerMode(o.dataset.mode)));
+
+    const champ = $("q");
+    champ.value = etat.q;
+    $("effacer").hidden = !etat.q;
+
+    let minuteur = null;
+    champ.addEventListener("input", () => {
+      $("effacer").hidden = !champ.value;
+      clearTimeout(minuteur);
+      minuteur = setTimeout(() => {
+        etat.q = champ.value.trim();
+        ecrireURL(); sauverReglages();
+        if (etat.q.length >= 2) lancerRecherche();
+      }, 120);
+    });
+    champ.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        etat.q = champ.value.trim();
+        ecrireURL(); sauverReglages();
+        lancerRecherche();
+      }
+    });
+    $("effacer").addEventListener("click", () => {
+      champ.value = ""; $("effacer").hidden = true;
+      etat.q = ""; ecrireURL(); sauverReglages();
+      champ.focus();
+      lancerRecherche();
+    });
+    $("form-recherche").addEventListener("submit", (e) => {
+      e.preventDefault();
+      etat.q = champ.value.trim();
+      ecrireURL(); sauverReglages();
+      lancerRecherche();
+      $("resultats").scrollIntoView({ behavior: "smooth" });
+    });
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "/" && document.activeElement !== champ) {
+        e.preventDefault();
+        champ.focus();
+      }
+    });
+
+    $("theme").addEventListener("change", (e) => { etat.theme = e.target.value; ecrireURL(); sauverReglages(); lancerRecherche(); });
+    $("duree").addEventListener("change", (e) => { etat.duree = e.target.value; ecrireURL(); sauverReglages(); majResultats(); });
+    $("tri").addEventListener("change", (e) => { etat.tri = e.target.value; ecrireURL(); sauverReglages(); majResultats(); });
+    $("fav").addEventListener("click", () => {
+      etat.fav = !etat.fav;
+      $("fav").setAttribute("aria-pressed", String(etat.fav));
+      ecrireURL(); sauverReglages();
+      if (etat.fav) {
+        const favs = chargerFavoris().map((f) => ({ id: f.id, representant: f, versions: [f] }));
+        groupes = favs;
+        dejaAffiche = true;
+        lotAffiche = PAS;
+        majResultats();
+      } else {
+        lancerRecherche();
+      }
+    });
+
+    $("voir-plus").addEventListener("click", () => { lotAffiche += PAS; majResultats(); });
+    $("panneau-fermer").addEventListener("click", () => $("panneau").close());
+    $("panneau").addEventListener("click", (e) => { if (e.target === $("panneau")) $("panneau").close(); });
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }
+
+    if (etat.q.length >= 2) lancerRecherche();
+    else if (typeof filmOuvert === "string" && filmOuvert) {
+      ouvrirFicheParId(filmOuvert);
+    } else majResultats();
+  }
+
+  async function ouvrirFicheParId(id) {
+    const tous = chargerFavoris().find((f) => f.id === id);
+    if (tous) ouvrirPanneau({ id: tous.id, representant: tous, versions: [tous] });
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();
