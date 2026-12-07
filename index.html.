@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="fr" dir="ltr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Ciné — films, séries et documentaires gratuits en français</title>
+  <meta name="description" content="Documentaires, films entiers et séries gratuits, en français ou sous-titrés en français, trouvés sur tout le web. Ciné n'héberge rien.">
+  <meta name="theme-color" content="#f3eee6">
+  <meta name="application-name" content="Ciné">
+  <meta name="apple-mobile-web-app-title" content="Ciné">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" type="image/svg+xml" href="icons/icon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,700&family=Outfit:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#resultats">Aller aux résultats</a>
+
+  <header class="entete">
+    <div class="marque">
+      <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+        <circle cx="24" cy="24" r="21" fill="none" stroke="currentColor" stroke-width="3"/>
+        <circle cx="24" cy="24" r="7.5" fill="none" stroke="currentColor" stroke-width="3"/>
+        <circle cx="24" cy="24" r="2.6" fill="currentColor"/>
+        <circle cx="24" cy="9.5" r="3.4" fill="currentColor"/>
+        <circle cx="36.7" cy="16.8" r="3.4" fill="currentColor"/>
+        <circle cx="36.7" cy="31.2" r="3.4" fill="currentColor"/>
+        <circle cx="24" cy="38.5" r="3.4" fill="currentColor"/>
+        <circle cx="11.3" cy="31.2" r="3.4" fill="currentColor"/>
+        <circle cx="11.3" cy="16.8" r="3.4" fill="currentColor"/>
+      </svg>
+      <span class="nom">Ciné</span>
+    </div>
+    <p class="slogan-site">films, séries et documentaires gratuits en français</p>
+  </header>
+
+  <nav class="onglets" role="tablist" aria-label="Type de programme">
+    <button class="onglet" id="onglet-doc" role="tab" data-mode="doc" aria-selected="true">Documentaires</button>
+    <button class="onglet" id="onglet-film" role="tab" data-mode="film" aria-selected="false">Films entiers</button>
+    <button class="onglet" id="onglet-serie" role="tab" data-mode="serie" aria-selected="false">Séries</button>
+  </nav>
+
+  <main id="principal">
+    <section class="bandeau">
+      <h1 id="bandeau-titre">Documentaires gratuits, en français</h1>
+      <p class="portee">Tout le web</p>
+    </section>
+
+    <form id="form-recherche" role="search" autocomplete="off">
+      <div class="champ">
+        <input id="q" type="search" inputmode="search" enterkeyhint="search"
+               placeholder="Océan, Kafka, un sujet, une envie…"
+               aria-label="Rechercher" spellcheck="false">
+        <button type="button" id="effacer" class="effacer" aria-label="Effacer le texte" hidden>×</button>
+      </div>
+      <button type="submit" class="btn-principal">Rechercher</button>
+    </form>
+
+    <section class="filtres" aria-label="Filtres">
+      <label class="filtre"><span id="theme-label">Thème</span>
+        <select id="theme"></select>
+      </label>
+      <label class="filtre"><span>Durée</span>
+        <select id="duree">
+          <option value="">Toutes</option>
+          <option value="court">Moins d’1 h</option>
+          <option value="moyen">1 h – 1 h 30</option>
+          <option value="long">Plus d’1 h 30</option>
+        </select>
+      </label>
+      <label class="filtre"><span>Tri</span>
+        <select id="tri">
+          <option value="">Pertinence</option>
+          <option value="recent">Plus récents</option>
+          <option value="court">Plus courts</option>
+          <option value="long">Plus longs</option>
+          <option value="titre">Titre</option>
+        </select>
+      </label>
+      <label class="filtre filtre-coeur"><span>Favoris</span>
+        <button type="button" id="fav" class="basculer" aria-pressed="false">♥ Favoris</button>
+      </label>
+    </section>
+
+    <p id="statut" class="statut" role="status" aria-live="polite"></p>
+
+    <section id="une" class="une" hidden>
+      <h2>Séance à la une</h2>
+      <div id="une-carte" class="carte-une"></div>
+    </section>
+
+    <section id="grille-series" class="grille-series" hidden>
+      <h2 id="grille-series-titre">Épisodes</h2>
+      <div id="grille-series-corps"></div>
+    </section>
+
+    <section id="resultats" aria-live="polite">
+      <div id="grille" class="grille"></div>
+      <button id="voir-plus" class="btn-secondaire" hidden>Voir plus</button>
+      <div id="vide" class="vide" hidden></div>
+    </section>
+
+    <section id="aussi-web" class="aussi-web">
+      <h2>Chercher aussi sur le web</h2>
+      <div id="liens-web" class="liens-web"></div>
+    </section>
+  </main>
+
+  <dialog id="panneau" class="panneau" aria-labelledby="panneau-titre">
+    <div class="panneau-barre">
+      <button type="button" id="panneau-fermer" class="btn-icone" aria-label="Fermer">×</button>
+    </div>
+    <div id="panneau-corps" class="panneau-corps"></div>
+  </dialog>
+
+  <footer class="pied">
+    <p>Ciné n’héberge rien. La recherche parcourt le web.
+       Elle ne garde que le français ou le sous-titré français.
+       Elle ne mélange pas films, séries et documentaires.</p>
+  </footer>
+
+  <script src="js/app.js"></script>
+</body>
+</html>
